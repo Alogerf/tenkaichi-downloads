@@ -1,0 +1,103 @@
+name: Sync Tenkaichi Downloads
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Forçar re-upload mesmo sem mudança de versão"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-downloads
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEST_REPO: ${{ github.repository }}
+      PC_REPO: Alogerf/tenkaichi-launcher
+      MOBILE_REPO: Alogerf/tenkaichi-launcher-mobile
+      TAG: latest
+    steps:
+      - name: Check latest upstream tags
+        id: check
+        run: |
+          set -euo pipefail
+          PC_TAG=$(gh release view -R "$PC_REPO" --json tagName --jq '.tagName')
+          MOB_TAG=$(gh release view -R "$MOBILE_REPO" --json tagName --jq '.tagName')
+          CUR_BODY=$(gh release view "$TAG" -R "$DEST_REPO" --json body --jq '.body' 2>/dev/null || echo "")
+
+          echo "pc_tag=$PC_TAG" >> "$GITHUB_OUTPUT"
+          echo "mob_tag=$MOB_TAG" >> "$GITHUB_OUTPUT"
+
+          FORCE="${{ inputs.force || 'false' }}"
+          if [ "$FORCE" != "true" ] && echo "$CUR_BODY" | grep -q "PC: \`${PC_TAG}\`" && echo "$CUR_BODY" | grep -q "Mobile: \`${MOB_TAG}\`"; then
+            echo "Sem mudança (PC=$PC_TAG, Mobile=$MOB_TAG). Pulando."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Mudança detectada! Atualizando para PC=$PC_TAG, Mobile=$MOB_TAG."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download, package and publish release
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          PC_TAG="${{ steps.check.outputs.pc_tag }}"
+          PC_VER="${PC_TAG#v}"
+          MOB_TAG="${{ steps.check.outputs.mob_tag }}"
+
+          WORK_DIR="$RUNNER_TEMP/tenkaichi_dl"
+          MODS_DIR="$WORK_DIR/mods"
+          rm -rf "$WORK_DIR"
+          mkdir -p "$MODS_DIR"
+
+          echo "[1/4] Baixando PC Launcher ($PC_TAG)..."
+          gh release download "$PC_TAG" -R "$PC_REPO" -D "$WORK_DIR" \
+            -p "Tenkaichi-Setup-${PC_VER}.exe" \
+            -p "Tenkaichi-${PC_VER}.AppImage" \
+            -p "modpack-manifest.json" \
+            --clobber
+          mv "$WORK_DIR/Tenkaichi-Setup-${PC_VER}.exe" "$WORK_DIR/Tenkaichi-PC-Setup.exe"
+          mv "$WORK_DIR/Tenkaichi-${PC_VER}.AppImage" "$WORK_DIR/Tenkaichi-PC.AppImage"
+
+          echo "[2/4] Baixando mods e gerando zip..."
+          mapfile -t MOD_FILES < <(python3 -c "import json,sys; print('\n'.join(m['fileName'] for m in json.load(open(sys.argv[1]))['mods']))" "$WORK_DIR/modpack-manifest.json")
+          for f in "${MOD_FILES[@]}"; do
+            gh release download "$PC_TAG" -R "$PC_REPO" -D "$MODS_DIR" -p "$f" --clobber
+          done
+          (cd "$MODS_DIR" && zip -q -1 "$WORK_DIR/Tenkaichi-Mods-1.20.1.zip" *.jar)
+
+          echo "[3/4] Baixando Mobile Launcher ($MOB_TAG)..."
+          gh release download "$MOB_TAG" -R "$MOBILE_REPO" -D "$WORK_DIR" -p "Tenkaichi-1.20.1-Release.apk" --clobber
+          mv "$WORK_DIR/Tenkaichi-1.20.1-Release.apk" "$WORK_DIR/Tenkaichi-Mobile.apk"
+
+          NOTES=$(printf "Atualizado automaticamente — PC: \`%s\` | Mobile: \`%s\` | Forge \`1.20.1\`\n\n- **PC (Windows):** \`Tenkaichi-PC-Setup.exe\`\n- **PC (Linux):** \`Tenkaichi-PC.AppImage\`\n- **Mods (Forge 1.20.1):** \`Tenkaichi-Mods-1.20.1.zip\` (%s mods)\n- **Mobile (Android):** \`Tenkaichi-Mobile.apk\`\n" "$PC_TAG" "$MOB_TAG" "${#MOD_FILES[@]}")
+
+          echo "[4/4] Atualizando release '$TAG'..."
+          if gh release view "$TAG" -R "$DEST_REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" -R "$DEST_REPO" --title "Tenkaichi Downloads (Latest)" --notes "$NOTES"
+            gh release upload "$TAG" -R "$DEST_REPO" --clobber \
+              "$WORK_DIR/Tenkaichi-PC-Setup.exe" \
+              "$WORK_DIR/Tenkaichi-PC.AppImage" \
+              "$WORK_DIR/Tenkaichi-Mods-1.20.1.zip" \
+              "$WORK_DIR/Tenkaichi-Mobile.apk"
+          else
+            gh release create "$TAG" -R "$DEST_REPO" \
+              --title "Tenkaichi Downloads (Latest)" \
+              --notes "$NOTES" \
+              --latest \
+              "$WORK_DIR/Tenkaichi-PC-Setup.exe" \
+              "$WORK_DIR/Tenkaichi-PC.AppImage" \
+              "$WORK_DIR/Tenkaichi-Mods-1.20.1.zip" \
+              "$WORK_DIR/Tenkaichi-Mobile.apk"
+          fi
